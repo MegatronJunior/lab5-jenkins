@@ -1,0 +1,69 @@
+pipeline {
+    agent any
+
+    options {
+        skipDefaultCheckout()
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    parameters {
+        string(name: 'ARTIFACT_PATH', defaultValue: '')
+        string(name: 'ARTIFACT_SHA256', defaultValue: '')
+        string(name: 'SOURCE_COMMIT', defaultValue: '')
+    }
+
+    environment {
+        NEXUS_URL = 'http://nexus:8081'
+        NEXUS_CREDENTIALS_ID = 'nexus_cred'
+        ANSIBLE_HOST_KEY_CHECKING = 'True'
+    }
+
+    stages {
+        stage('Download from Nexus') {
+            steps {
+                deleteDir()
+                withCredentials([usernamePassword(credentialsId: env.NEXUS_CREDENTIALS_ID, usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASS')]) {
+                    sh '''
+                        set +x
+                        printf '%s\\n' "$ARTIFACT_PATH" | grep -Eq '^lab5/[0-9]+-[0-9a-f]{40}/[a-zA-Z0-9_.-]+[.]whl$'
+                        printf '%s\\n' "$ARTIFACT_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+                        printf '%s\\n' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+                        test "$(basename "$(dirname "$ARTIFACT_PATH")" | cut -d- -f2)" = "$SOURCE_COMMIT"
+                        mkdir release
+                        file="release/$(basename "$ARTIFACT_PATH")"
+                        curl --fail --silent --show-error --retry 3 -u "$NEXUS_USER:$NEXUS_PASS" -o "$file" "$NEXUS_URL/repository/lab5-releases/$ARTIFACT_PATH"
+                        printf '%s  %s\\n' "$ARTIFACT_SHA256" "$file" | sha256sum -c -
+                    '''
+                }
+            }
+        }
+        stage('Git clone ansible') {
+            steps {
+                sh '''
+                    git clone --no-local -- "$REPO_URL" source
+                    git -C source checkout --detach "$SOURCE_COMMIT"
+                '''
+            }
+        }
+        stage('Run ansible') {
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'deploy_ssh', keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')]) {
+                    sh '''
+                        export ANSIBLE_CONFIG="$WORKSPACE/source/ansible/ansible.cfg"
+                        export ANSIBLE_SSH_ARGS="-o UserKnownHostsFile=/run/lab5/known_hosts -o StrictHostKeyChecking=yes"
+                        ansible-playbook -i source/ansible/inventory.ini source/ansible/site.yml -u "$SSH_USER" --private-key "$SSH_KEY" -e "release_file=$WORKSPACE/release/$(basename "$ARTIFACT_PATH")" -e "release_sha256=$ARTIFACT_SHA256"
+                    '''
+                }
+            }
+        }
+        stage('Health check') {
+            steps {
+                sh '''
+                    curl --fail --silent --show-error --retry 10 --retry-connrefused http://target/
+                    curl --fail --silent --show-error --retry 10 --retry-connrefused http://target/health
+                '''
+            }
+        }
+    }
+}

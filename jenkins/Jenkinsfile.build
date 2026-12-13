@@ -1,0 +1,105 @@
+pipeline {
+    agent any
+
+    options {
+        skipDefaultCheckout()
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    environment {
+        NEXUS_URL = 'http://nexus:8081'
+        NEXUS_CREDENTIALS_ID = 'nexus_cred'
+        SONAR_HOST_URL = 'http://sonarqube:9000'
+    }
+
+    stages {
+        stage('Environment Check') {
+            steps {
+                sh 'python3 --version; git --version; java -version; sonar-scanner --version'
+            }
+        }
+        stage('Git clone') {
+            steps {
+                deleteDir()
+                sh '''
+                    git clone --no-local -- "$REPO_URL" source
+                    cd source
+                    git checkout --detach "$REPO_REF"
+                '''
+                script {
+                    env.SOURCE_COMMIT = sh(script: 'git -C source rev-parse HEAD', returnStdout: true).trim()
+                }
+            }
+        }
+        stage('Build') {
+            steps {
+                dir('source') {
+                    sh '''
+                        python3 -m venv .venv
+                        .venv/bin/pip install -r requirements-dev.txt
+                        .venv/bin/python -m build --wheel
+                        .venv/bin/pip install dist/*.whl
+                    '''
+                }
+            }
+        }
+        stage('Run tests') {
+            steps {
+                dir('source') {
+                    script {
+                        env.TEST_EXIT = sh(script: 'PYTHONPATH=app .venv/bin/python -m pytest -v --junitxml=junit.xml --alluredir=allure-results --cov=app --cov-report=term --cov-report=xml:coverage.xml', returnStatus: true).toString()
+                    }
+                }
+            }
+        }
+        stage('Generate Allure report') {
+            steps {
+                junit 'source/junit.xml'
+                sh 'allure generate source/allure-results --clean --single-file -o source/allure-report'
+                archiveArtifacts artifacts: 'source/allure-report/**,source/allure-results/**'
+                script {
+                    if (env.TEST_EXIT != '0') {
+                        error('Unit tests failed')
+                    }
+                }
+            }
+        }
+        stage('SonarQube Analysis') {
+            steps {
+                dir('source') {
+                    withCredentials([string(credentialsId: 'sonar_token', variable: 'SONAR_TOKEN')]) {
+                        sh 'sonar-scanner -Dsonar.projectVersion="$BUILD_NUMBER" -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300'
+                    }
+                }
+            }
+        }
+        stage('Deploy to Nexus') {
+            steps {
+                script {
+                    env.ARTIFACT_NAME = sh(script: 'basename source/dist/*.whl', returnStdout: true).trim()
+                    env.ARTIFACT_PATH = "lab5/${env.BUILD_NUMBER}-${env.SOURCE_COMMIT}/${env.ARTIFACT_NAME}"
+                    env.ARTIFACT_SHA256 = sh(script: 'sha256sum "source/dist/$ARTIFACT_NAME" | cut -d " " -f 1', returnStdout: true).trim()
+                }
+                withCredentials([usernamePassword(credentialsId: env.NEXUS_CREDENTIALS_ID, usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASS')]) {
+                    sh '''
+                        set +x
+                        curl --fail --silent --show-error --retry 3 -u "$NEXUS_USER:$NEXUS_PASS" --upload-file "source/dist/$ARTIFACT_NAME" "$NEXUS_URL/repository/lab5-releases/$ARTIFACT_PATH"
+                        echo "Uploaded: $ARTIFACT_PATH"
+                        echo "SHA256: $ARTIFACT_SHA256"
+                    '''
+                }
+                archiveArtifacts artifacts: 'source/dist/*.whl', fingerprint: true
+            }
+        }
+        stage('Run deploy job') {
+            steps {
+                build job: 'lab5-deploy', wait: true, propagate: true, parameters: [
+                    string(name: 'ARTIFACT_PATH', value: env.ARTIFACT_PATH),
+                    string(name: 'ARTIFACT_SHA256', value: env.ARTIFACT_SHA256),
+                    string(name: 'SOURCE_COMMIT', value: env.SOURCE_COMMIT)
+                ]
+            }
+        }
+    }
+}
