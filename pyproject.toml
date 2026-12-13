@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lab5-app"
+version = "1.0.0"
+requires-python = ">=3.10"
+dependencies = ["Flask==3.1.1", "gunicorn==23.0.0"]
+
+[tool.setuptools]
+py-modules = ["app"]
+package-dir = {"" = "app"}

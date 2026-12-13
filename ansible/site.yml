@@ -1,0 +1,132 @@
+---
+- name: Deploy Flask application
+  hosts: app_hosts
+  vars:
+    app_dir: /opt/lab5-app
+    app_user: lab5app
+  tasks:
+    - name: Install dependencies
+      ansible.builtin.apt:
+        name:
+          - python3-venv
+          - supervisor
+          - nginx
+        update_cache: true
+        cache_valid_time: 3600
+        state: present
+
+    - name: Create application user
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        shell: /usr/sbin/nologin
+        create_home: false
+        system: true
+
+    - name: Create application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Copy wheel
+      ansible.builtin.copy:
+        src: "{{ release_file }}"
+        dest: "{{ app_dir }}/{{ release_file | basename }}"
+        mode: '0644'
+
+    - name: Verify release checksum
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/{{ release_file | basename }}"
+        checksum_algorithm: sha256
+      register: release_stat
+
+    - name: Check release checksum
+      ansible.builtin.assert:
+        that:
+          - release_stat.stat.checksum == release_sha256
+
+    - name: Install wheel into virtual environment
+      ansible.builtin.pip:
+        name: "{{ app_dir }}/{{ release_file | basename }}"
+        virtualenv: "{{ app_dir }}/venv"
+        virtualenv_command: python3 -m venv
+        state: forcereinstall
+
+    - name: Configure Nginx
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/lab5
+        mode: '0644'
+        content: |
+          server {
+              listen 80;
+              location / {
+                  proxy_pass http://127.0.0.1:8080;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+              }
+          }
+
+    - name: Remove default Nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+
+    - name: Enable application site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/lab5
+        dest: /etc/nginx/sites-enabled/lab5
+        state: link
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Configure Supervisor
+      ansible.builtin.copy:
+        dest: /etc/supervisor/conf.d/lab5.conf
+        mode: '0644'
+        content: |
+          [program:lab5-app]
+          command={{ app_dir }}/venv/bin/gunicorn --bind 127.0.0.1:8080 app:app
+          directory={{ app_dir }}
+          user={{ app_user }}
+          autostart=true
+          autorestart=true
+          stdout_logfile=/var/log/lab5-app.log
+          stderr_logfile=/var/log/lab5-app-error.log
+
+          [program:lab5-nginx]
+          command=/usr/sbin/nginx -g "daemon off;"
+          autostart=true
+          autorestart=true
+
+    - name: Check Supervisor status
+      ansible.builtin.command: supervisorctl status
+      register: supervisor_status
+      failed_when: false
+      changed_when: false
+
+    - name: Start Supervisor
+      ansible.builtin.command: supervisord -c /etc/supervisor/supervisord.conf
+      when: supervisor_status.rc != 0 and 'unix://' in supervisor_status.stdout + supervisor_status.stderr
+
+    - name: Reload Supervisor configuration
+      ansible.builtin.command: supervisorctl update
+      changed_when: false
+
+    - name: Restart application
+      ansible.builtin.command: supervisorctl restart lab5-app
+
+    - name: Restart Nginx
+      ansible.builtin.command: supervisorctl restart lab5-nginx
+
+    - name: Verify application health
+      ansible.builtin.uri:
+        url: http://127.0.0.1/health
+        status_code: 200
+      register: health
+      retries: 15
+      delay: 2
+      until: health.status == 200 and health.json.status == 'ok'
